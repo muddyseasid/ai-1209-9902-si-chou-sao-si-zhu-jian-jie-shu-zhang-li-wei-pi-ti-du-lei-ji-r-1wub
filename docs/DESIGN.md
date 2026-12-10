@@ -11,7 +11,7 @@
 
 ## 2. 模块依赖 DAG
 
-七个子包之间维持严格有向无环依赖，且跨模块调用仅通过公共门面 `models.py`、`service.py` 与 `__init__.py` 进行：
+八个子包之间维持严格有向无环依赖，且跨模块调用仅通过公共门面 `models.py`、`service.py` 与 `__init__.py` 进行：
 
 ```text
 basin_batch_feed (L0) -------------------+
@@ -25,9 +25,11 @@ basin_batch_feed (L0) -------------------+
                                  filature_shard_sum (L3)
                                          |
 reel_epoch_ledger (L0) ------------------+---> denier_weight_step (L4)
+                                         |              |
+                                         |              v
+                                         |      basin_grade_sum (L5)
                                          |
-                                         v
-                                 reel_equiv_bench (L5)
+                                         +---> reel_equiv_bench (L5)
 ```
 
 顶层 `pipeline.py` 串联上述子包，并将 `reel_epoch_ledger` 维护的生效代际 `EpochSpec` 统一下发给 `sericin_mask_norm`、`slub_outlier_guard`、`filature_shard_sum` 与 `denier_weight_step` 四个下游模块。
@@ -62,6 +64,12 @@ reel_epoch_ledger (L0) ------------------+---> denier_weight_step (L4)
   - `retraction_log`：以 `commit_key` 唯一约束保证同一分片不会被重复撤回。
 - 所有写入事务显式开启 `BEGIN IMMEDIATE`，验证 `expected_revision` 匹配后提交，冲突时抛出并发修订异常。
 - 当执行代际切换或回滚时，`denier_weight_step` 校验输入分片的 `epoch_version == active_epoch.version`，拒绝陈旧代际梯度污染，并在回滚时从账本快照恢复锚定权重与清空暂存微批缓冲。
+
+### 3.6 分盆纤度隔离与迟报定级 (`basin_grade_sum`)
+- **分盆归约**：`GuardedBatch` 在守护判定之后按 `basin_id` 一次 O(N) 遍历拆分为每盆一个 `BasinShardEntry`（量化贡献 + 车位覆盖 + 最大事件时间）。每样本的归一化取值与可靠性权重在拆分前已确定，因此每盆的流式累加与该盆单独整批处理严格相等（定点 Decimal 加法满足交换/结合律，差值为 0），且全部盆合并后与全局 epoch 累加器逐位一致。
+- **补报隔离**：每盆持有独立的 `ShardAccumulator`（`BasinAccumulatorBook`），一盆的补报、乱序拆送或撤回只改变本盆读数，其他盆的纤度权重、梯度均值与损失完全不动。
+- **账本持久化**：分盆贡献以 `basins` 列表嵌入 `basin_commits.shard_payload_json`（顶层全局字段保持不变，旧数据兼容）；重启或回滚后按提交序号重放即可逐盆重建，对账误差为 0。撤回迟到分片时按盆精确扣减，车位覆盖以多重集合精确回退；`max_event_ts_ms` 为单调高水位，撤回不回退，使迟报宽限判定保持保守方向（宁可多等，不可早判）。
+- **定级就绪闸门**：`GradingPolicy` 对每盆独立判定四道闸门——有效样本数下限、车位覆盖数下限、因果水位越过该盆最大事件时间加迟报宽限、离群率上限。全部通过方可定级（按加权均方纤度残差分 A/B/C/D 档），否则保持 `PENDING` 并输出具体原因；收齐的盆先行定级，不被迟报盆阻塞。
 
 ## 4. 二期演进预留钩子
 

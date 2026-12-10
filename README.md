@@ -24,13 +24,16 @@ PYTHONPATH=src python3 -m cocoon_reel_accum.cli bench --items 600 --batches 12
 # 运行五态等价校验、规则切版回滚与迟到车位撤回重放
 PYTHONPATH=src python3 -m cocoon_reel_accum.cli fault-replay
 
+# 重放混盆乱序加迟报补报场景，校验分盆隔离、整批对齐与定级判定
+PYTHONPATH=src python3 -m cocoon_reel_accum.cli basin-replay
+
 # 启动本地 HTTP 服务（默认监听 127.0.0.1:8000）
 PYTHONPATH=src python3 -m cocoon_reel_accum.cli serve --host 127.0.0.1 --port 8000
 ```
 
 ## 架构与模块划分
 
-代码位于 `src/cocoon_reel_accum/`，由 7 个物理独立、严格单向无环（DAG）的领域子包以及顶层编排层构成，每个子包均通过 `models.py` 与 `service.py` 暴露稳定公共接口：
+代码位于 `src/cocoon_reel_accum/`，由 8 个物理独立、严格单向无环（DAG）的领域子包以及顶层编排层构成，每个子包均通过 `models.py` 与 `service.py` 暴露稳定公共接口：
 
 1. `basin_batch_feed`：煮茧槽绪丝张力分片接入、因果时间窗水位截断、断绪/空槽填充掩码与规范排序键生成。
 2. `sericin_mask_norm`：丝胶溶失率与解舒张力大基准偏置中心化缩放、零方差/空桶保护以及缺失哨兵零贡献隔离。
@@ -38,7 +41,8 @@ PYTHONPATH=src python3 -m cocoon_reel_accum.cli serve --host 127.0.0.1 --port 80
 4. `filature_shard_sum`：基于定点数高精度上下文（`decimal.Decimal`）的多车位分片归约、五态提交精确数值等价与迟到分片精确撤回。
 5. `denier_weight_step`：纤度偏差微批梯度累积、梯度范数裁剪、权重衰减更新以及规则代际切换隔离。
 6. `reel_epoch_ledger`：基于 SQLite WAL 模式的规则代际事件账本（`reel_epochs`、`basin_commits`、`retraction_log`），通过 `BEGIN IMMEDIATE` 乐观锁实现幂等提交、迟到分片撤回与代际回滚。
-7. `reel_equiv_bench`：五态等价对拍校验器与 `tracemalloc` 流式线性内存/P95 延迟探针。
+7. `basin_grade_sum`：分盆纤度隔离归约（一盆补报/撤回不污染别盆读数）、分盆流式与整批精确对齐、迟报定级就绪闸门与 A/B/C/D 定级。
+8. `reel_equiv_bench`：五态等价对拍校验器与 `tracemalloc` 流式线性内存/P95 延迟探针。
 
 顶层编排文件包括 `pipeline.py`（端到端流水线与代际下发）、`http_api.py`（标准库多线程 HTTP 接口）、`cli.py`（命令行入口）与 `__main__.py`。
 
@@ -48,6 +52,7 @@ PYTHONPATH=src python3 -m cocoon_reel_accum.cli serve --host 127.0.0.1 --port 80
 - **大基准偏置与掩码零污染**：煮茧张力与水温读数常带有 `1e6` 级传感偏置；归一化阶段以锚点移位差值计算方差并对零方差与空桶进行保护，所有空槽填充位、断绪记录及哨兵值均被严格掩码置零，不改变有效样本统计量。
 - **极端脉冲稳健加权**：颣节与落绪冲击产生的大幅置信得分采用平移最大值指数归一并施加下界保护，避免指数上溢或全零下溢。
 - **因果水位与代际账本**：超出当前水位线的未来时间戳样本在接入阶段即被拦截隔离；规则版本在 SQLite WAL 账本内经 `BEGIN IMMEDIATE` 事务受控推进，并向下游 4 个模块同步生效代际，代际回滚时自动清除陈旧累加状态并恢复锚定权重。
+- **分盆纤度隔离与迟报定级**：守护判定后的批次按煮茧槽拆分为分盆量化贡献，每盆独立累加本盆纤度——一盆补报、乱序拆送或撤回均不改变其他盆读数，且分盆流式结果与该盆整批处理严格相等；分盆贡献随账本 payload 持久化，并发入账后重启续跑对账误差为零。定级闸门按盆独立评估样本量、车位覆盖、水位宽限与离群率，收齐的盆先行定级，迟报盆保持 `PENDING` 并输出原因。
 
 ## HTTP 服务接口与二期演进预留
 
@@ -57,6 +62,7 @@ PYTHONPATH=src python3 -m cocoon_reel_accum.cli serve --host 127.0.0.1 --port 80
 - `GET /routes`：返回全部已注册 HTTP 路由与方法说明。
 - `POST /api/v1/reeling/ingest`：提交一批煮茧槽绪丝张力采样记录，执行掩码清洗、归一化、离群隔离、分片归约与梯度步进，并返回批次摘要与账本提交凭证。
 - `GET /api/v1/reeling/ledger`：查询当前规则代际、已提交分片数量、撤回记录数与最近批次摘要。
+- `GET /api/v1/reeling/basins`：查询各盆纤度读数与迟报定级就绪判定（哪些盆可先定级、哪些盆继续等待及原因）。
 - `GET /api/v1/reeling/reconcile`：按指定代际或默认当前代际执行分片累加和与账本事件重放核对，输出核对误差与一致性状态。
 - `POST /api/v1/reeling/epoch-rollback`：基于乐观锁校验执行规则代际回滚或迟到分片撤回，隔离陈旧累加器并返回回滚后的生效代际快照。
 

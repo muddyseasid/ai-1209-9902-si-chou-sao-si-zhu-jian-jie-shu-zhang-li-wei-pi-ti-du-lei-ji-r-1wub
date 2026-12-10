@@ -27,6 +27,11 @@ ROUTE_CATALOG: tuple[dict[str, str], ...] = (
     },
     {
         "method": "GET",
+        "path": "/api/v1/reeling/basins",
+        "summary": "Per-basin denier readouts and late-report grading readiness decisions",
+    },
+    {
+        "method": "GET",
         "path": "/api/v1/reeling/reconcile",
         "summary": "Replay SQLite WAL commits and verify exact numerical parity against live state",
     },
@@ -72,6 +77,9 @@ class ReelingHTTPApplication:
 
             if upper_method == "GET" and path == "/api/v1/reeling/ledger":
                 return int(HTTPStatus.OK), self._pipeline.ledger_status()
+
+            if upper_method == "GET" and path == "/api/v1/reeling/basins":
+                return int(HTTPStatus.OK), self._pipeline.basin_grade_report()
 
             if upper_method == "GET" and path == "/api/v1/reeling/reconcile":
                 epoch_param = query.get("epoch_version", [None])[0]

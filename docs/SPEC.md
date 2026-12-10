@@ -39,6 +39,8 @@
 4. **因果水位封闭性**：`event_ts_ms > watermark_ts_ms` 的样本不得进入归一化统计或梯度累加，必须计入未来隔离列表。
 5. **幂等提交与精确撤回**：重复提交相同 `(epoch_version, commit_key)` 返回幂等命中结果且不重复累加；对已提交分片执行撤回后，剩余累加和必须与从未提交该分片的参考结果一致（差值 `< 1e-12`）；重复撤回同一分片必须被幂等拦截。
 6. **线性流式内存**：流式持续处理 `N` 条采样时，归约状态仅保留有界窗口摘要，峰值增量内存随窗口大小保持有界，不随历史总批次数呈平方增长。
+7. **分盆隔离与整批对齐**：同一有效样本集无论按单盆整批、混盆乱序拆批或分盆补报提交，每盆的归约梯度、权重与损失必须与该盆单独整批处理的参考结果严格一致（差值 `< 1e-12`）；任一盆的补报或撤回不得改变其他盆的读数（差值 `== 0.0`）；全部盆合并结果必须与全局 epoch 累加器逐位一致。
+8. **迟报定级闸门**：每盆仅在有效样本数、车位覆盖数、因果水位宽限与离群率四道闸门全部通过时方可定级，否则保持 `PENDING` 并输出未通过原因；任一盆的定级就绪状态不得依赖其他盆的到达进度。
 
 ## 3. CLI 契约
 
@@ -48,6 +50,8 @@
   输出吞吐（`samples_per_sec`）、`p95_latency_ms`、`peak_mem_kib` 与 `memory_ratio_2x_vs_1x`。
 - `python3 -m cocoon_reel_accum.cli fault-replay [--seed 7]`
   执行五态等价校验、大偏置+填充隔离校验、代际并发乐观锁冲突校验、回滚陈旧隔离校验与迟到车位撤回对账，返回 `all_passed: true` 及各场景明细。
+- `python3 -m cocoon_reel_accum.cli basin-replay [--seed 7]`
+  重放三盆长短不一、乱序混批加迟报补报场景，校验跨盆隔离差值为 0、分盆流式与分盆整批对齐、撤回重对齐、重启续跑对账一致以及定级就绪判定，返回 `all_passed: true` 与最终分盆定级报告。
 - `python3 -m cocoon_reel_accum.cli serve [--host 0.0.0.0] [--port 8000] [--db /tmp/cocoon_reel_ledger.db]`
   启动多线程 HTTP 服务。
 
@@ -60,7 +64,8 @@
 - `POST /api/v1/reeling/ingest` -> `200 OK` / `400 Bad Request` / `409 Conflict`
   请求体包含 `commit_key`、`epoch_version`（可选，默认当前生效代际）、`samples` 列表；返回批次归约摘要、隔离统计、更新后权重及幂等标识 `deduplicated`。
 - `GET /api/v1/reeling/ledger` -> `200 OK`: 返回当前生效 `EpochSpec`、累计已提交分片数、已撤回分片数与当前权重向量。
-- `GET /api/v1/reeling/reconcile?epoch_version=<int>` -> `200 OK`: 对比实时累加器与 SQLite 事件账本重放结果，返回 `reconciled: true` 与 `max_abs_delta`。
+- `GET /api/v1/reeling/basins` -> `200 OK`: 返回各盆纤度读数（本盆权重、梯度均值、加权损失）、定级就绪判定（`ready_basins` / `waiting_basins` 及未通过原因）、定级结果（`A`/`B`/`C`/`D`/`PENDING`）以及全盆合并与全局累加器的对齐差值。
+- `GET /api/v1/reeling/reconcile?epoch_version=<int>` -> `200 OK`: 对比实时累加器与 SQLite 事件账本重放结果，返回 `reconciled: true`、`basin_reconciled: true` 与 `max_abs_delta`。
 - `POST /api/v1/reeling/epoch-rollback` -> `200 OK` / `400 Bad Request` / `409 Conflict`
   支持 `action="rollback"`（回滚至指定 `target_epoch` 并校验 `expected_revision`）或 `action="retract"`（撤回指定 `commit_key` 的迟到故障分片）。
 - 未知路径 -> `404 Not Found`: `{"error": "not_found", "path": "..."}`。

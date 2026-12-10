@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Sequence
 
 from .basin_batch_feed import BasinBatchFeedService, FeedPolicy, ReelSample, generate_synthetic_samples
+from .basin_grade_sum import BasinAccumulatorBook, BasinGradeSumService, BasinShardEntry, GradingPolicy
 from .denier_weight_step import DenierWeightStepService, ModelStepState
 from .filature_shard_sum import FilatureShardSumService, ShardAccumulator, ShardContribution
 from .reel_epoch_ledger import EpochSpec, EpochStateError, OptimisticLockError, ReelEpochLedgerService
@@ -32,6 +33,7 @@ class IngestOutcome:
     weights: tuple[float, float, float]
     mean_gradients: tuple[float, float, float]
     mean_loss: float
+    basin_clean_counts: dict[str, int] | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """Serialize ingest outcome for HTTP and CLI responses."""
@@ -48,6 +50,7 @@ class IngestOutcome:
             "weights": list(self.weights),
             "mean_gradients": list(self.mean_gradients),
             "mean_loss": self.mean_loss,
+            "basin_clean_counts": dict(self.basin_clean_counts or {}),
         }
 
 
@@ -59,6 +62,7 @@ class CocoonReelingPipeline:
         db_path: str = ":memory:",
         initial_watermark_ts_ms: int = 1_700_000_000_000,
         max_history_shards: int = 128,
+        grading_policy: GradingPolicy | None = None,
     ) -> None:
         self._lock = threading.RLock()
         self._ledger = ReelEpochLedgerService(db_path=db_path)
@@ -68,11 +72,14 @@ class CocoonReelingPipeline:
         self._reducer = FilatureShardSumService(max_history_shards=max_history_shards)
         self._stepper = DenierWeightStepService()
         self._bench = ReelEquivBenchService()
+        self._basin_svc = BasinGradeSumService(reducer=self._reducer, stepper=self._stepper)
+        self._grading_policy = grading_policy if grading_policy is not None else GradingPolicy()
 
         active_epoch = self._ledger.ensure_initial_epoch(
             EpochSpec(epoch_version=1, revision=1, watermark_ts_ms=initial_watermark_ts_ms)
         )
         self._accumulator = ShardAccumulator.empty(active_epoch.epoch_version)
+        self._basin_book: BasinAccumulatorBook = self._basin_svc.create_book(active_epoch.epoch_version)
         self._step_state: ModelStepState = self._stepper.state_from_epoch(active_epoch)
         self._rebuild_active_state_from_ledger()
 
@@ -104,11 +111,14 @@ class CocoonReelingPipeline:
         commits = self._ledger.list_effective_commits(active.epoch_version)
         self._reducer.reset_history()
         acc = ShardAccumulator.empty(active.epoch_version)
+        book = self._basin_svc.create_book(active.epoch_version)
         for rec in commits:
             acc = self._reducer.add_contribution(
                 acc, ShardContribution.from_storage_dict(rec.shard_payload), retain=True
             )
+            book.add_entries(BasinShardEntry.parse_storage_list(rec.shard_payload.get("basins")))
         self._accumulator = acc
+        self._basin_book = book
         self._step_state, _ = self._stepper.recompute_from_anchor(active, acc)
 
     def active_epoch(self) -> EpochSpec:
@@ -144,15 +154,19 @@ class CocoonReelingPipeline:
             feed_b = self._feed.ingest_batch(samples, feed_pol, active.epoch_version, commit_key)
             guard_b = self._guard.evaluate_batch(self._norm.normalize_batch(feed_b, norm_pol), slub_pol)
             contrib = self._reducer.compute_contribution(guard_b, active.anchor_weights, commit_key)
+            basin_entries = self._basin_svc.split_batch(guard_b, active.anchor_weights, commit_key)
 
             candidate_acc = self._reducer.add_contribution(self._accumulator, contrib, retain=False)
             candidate_state, _ = self._stepper.recompute_from_anchor(active, candidate_acc)
+            shard_payload = contrib.to_storage_dict()
+            shard_payload["basins"] = [entry.to_storage_dict() for entry in basin_entries]
             receipt = self._ledger.record_commit(
-                active.epoch_version, commit_key, contrib.to_storage_dict(),
+                active.epoch_version, commit_key, shard_payload,
                 feed_b.digest, candidate_state.weights, expected_revision,
             )
             if not receipt.deduplicated:
                 self._accumulator = self._reducer.add_contribution(self._accumulator, contrib, retain=True)
+                self._basin_book.add_entries(basin_entries)
                 self._step_state = candidate_state
 
             return IngestOutcome(
@@ -160,6 +174,7 @@ class CocoonReelingPipeline:
                 receipt.feed_digest, guard_b.active_clean_count, guard_b.outlier_count,
                 guard_b.masked_count, len(feed_b.future_quarantined), self._step_state.weights,
                 self._accumulator.mean_gradients(), self._accumulator.mean_loss(),
+                {entry.basin_id: entry.contribution.clean_count for entry in basin_entries},
             )
 
     def advance_epoch(
@@ -201,6 +216,9 @@ class CocoonReelingPipeline:
             if not receipt.deduplicated and receipt.retracted_payload is not None:
                 contrib = ShardContribution.from_storage_dict(receipt.retracted_payload)
                 self._accumulator = self._reducer.retract_contribution(self._accumulator, contrib)
+                self._basin_book.retract_entries(
+                    BasinShardEntry.parse_storage_list(receipt.retracted_payload.get("basins"))
+                )
                 self._step_state, _ = self._stepper.recompute_from_anchor(active, self._accumulator)
                 final_rev = self._ledger.update_epoch_weights(
                     active.epoch_version, self._step_state.weights, expected_revision=receipt.revision
@@ -232,6 +250,19 @@ class CocoonReelingPipeline:
                 "surviving_clean_count": self._accumulator.clean_count,
             }
 
+    def basin_grade_report(self) -> dict[str, Any]:
+        """Evaluate per-basin denier readouts and grading readiness for the active epoch."""
+        with self._lock:
+            active = self._ledger.get_active_epoch()
+            report = self._basin_svc.evaluate(self._basin_book, active, self._grading_policy)
+            merged = self._basin_svc.merge_book(self._basin_book)
+            alignment = self._reducer.compare_accumulators(self._accumulator, merged)
+            payload = report.to_dict()
+            payload["grading_policy"] = self._grading_policy.to_dict()
+            payload["global_vs_merged_basins_delta"] = alignment.max_abs_delta
+            payload["global_alignment_ok"] = alignment.reconciled
+            return payload
+
     def reconcile_ledger(self, epoch_version: int | None = None) -> dict[str, Any]:
         """Replay SQLite WAL commits and verify exact numerical reconciliation with live state."""
         with self._lock:
@@ -243,13 +274,20 @@ class CocoonReelingPipeline:
                 target_ver, (ShardContribution.from_storage_dict(c.shard_payload) for c in commits), retain=False
             )
             replayed_state, _ = self._stepper.recompute_from_anchor(epoch, replayed_acc)
+            replayed_book = self._basin_svc.create_book(target_ver)
+            for c in commits:
+                replayed_book.add_entries(BasinShardEntry.parse_storage_list(c.shard_payload.get("basins")))
 
             if target_ver == active.epoch_version:
                 cmp = self._reducer.compare_accumulators(self._accumulator, replayed_acc)
                 w_delta = self._stepper.max_weight_delta(self._step_state.weights, replayed_state.weights)
                 max_delta, reconciled = max(cmp.max_abs_delta, w_delta), cmp.reconciled and w_delta <= 1e-12
+                basin_reconciled, basin_max_delta = self._basin_svc.compare_books(
+                    self._basin_book, replayed_book
+                )
             else:
                 max_delta, reconciled = 0.0, True
+                basin_reconciled, basin_max_delta = True, 0.0
 
             digest_src = f"{target_ver}:{len(commits)}:{replayed_acc.weight_mass}:{replayed_acc.grad_tension}"
             return {
@@ -259,6 +297,8 @@ class CocoonReelingPipeline:
                 "effective_commits": len(commits),
                 "replayed_clean_count": replayed_acc.clean_count,
                 "replayed_weights": list(replayed_state.weights),
+                "basin_reconciled": basin_reconciled,
+                "basin_max_abs_delta": basin_max_delta,
                 "checkpoint_digest": hashlib.sha256(digest_src.encode("utf-8")).hexdigest()[:16],
             }
 
